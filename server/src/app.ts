@@ -124,6 +124,7 @@ import { companyRoutes } from "./routes/companies.js";
 import { companySkillRoutes } from "./routes/company-skills.js";
 import { companySkillPolicyRoutes } from "./routes/company-skill-policy.js";
 import { inboxAgentPolicyRoutes } from "./routes/inbox-agent-policy.js";
+import { escalationPolicyRoutes } from "./routes/escalation-policy.js";
 import { builtInAgentRoutes } from "./routes/built-in-agents.js";
 import { folderRoutes } from "./routes/folders.js";
 import { recordRoutes } from "./routes/records.js";
@@ -881,6 +882,7 @@ export async function createApp(
   apiDispatch.use(companySkillRoutes(db, { pluginWorkerManager: workerManager }), { scopeMiddlewareToRoutes: true });
   apiDispatch.use(companySkillPolicyRoutes(db));
   apiDispatch.use(inboxAgentPolicyRoutes(db));
+  apiDispatch.use(escalationPolicyRoutes(db));
   apiDispatch.use(agentCommentaryRoutes(db));
   apiDispatch.use(agentChatMessageRoutes(db));
   apiDispatch.use(builtInAgentRoutes(db));

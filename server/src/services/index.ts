@@ -243,3 +243,6 @@ export {
   evaluateEffectivePermissions,
   type RecordServiceActor,
 } from "./records.js";
+
+export { escalationPolicyService } from "./escalation-policy.js";
+export { escalationRoutingService } from "./escalation-routing.js";

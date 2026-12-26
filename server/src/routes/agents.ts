@@ -38,6 +38,7 @@ import { createAgentLifecycle } from "../services/agent-lifecycle.js";
 import { isAgentSetupDraft } from "../modules/agent-lifecycle/index.js";
 
 import { agentIdentityService } from "../services/agent-identity.js";
+import { escalationPolicyService } from "../services/escalation-policy.js";
 import { aiConnectionRouterService, poolMemberRuntimeConfig } from "../services/ai-connection-router.js";
 import { connectionIntentService } from "../services/connection-intents.js";
 import { assertCloudTrialInferenceEligible } from "../services/cloud-trial-inference.js";
@@ -4794,15 +4795,100 @@ function inlineAgentFileMimeType(filename: string): string | null {
       return;
     }
 
-    const query = agentMineInboxQuerySchema.parse(req.query);
+    const rawView = req.query.view;
+    if (rawView !== undefined) {
+      if (typeof rawView !== "string" || !["action", "observing", "all", "participated"].includes(rawView)) {
+        throw badRequest("view must be one of action, observing, all, or participated");
+      }
+    }
+    const query = agentMineInboxQuerySchema.parse({ ...req.query, view: undefined });
+    const companyId = req.actor.companyId;
+    const readCondition = await issueReadSqlCondition(db, req.actor);
+    const policy = await escalationPolicyService(db).getEffective(companyId);
+    const requestedView = (rawView as "action" | "observing" | "all" | "participated" | undefined) ?? policy.mineDefault;
     const issuesSvc = issueService(db);
-    const rows = await issuesSvc.list(req.actor.companyId, {
-      readCondition: await issueReadSqlCondition(db, req.actor),
+    const participationRows = await issuesSvc.list(companyId, {
+      readCondition,
       touchedByUserId: query.userId,
       inboxArchivedByUserId: query.userId,
       status: query.status,
       limit: ISSUE_LIST_DEFAULT_LIMIT,
     });
+
+    const actionIssueIds = new Set<string>();
+    try {
+      const actionRows = await db.execute(sql`
+        SELECT issue_thread_interactions.issue_id::text AS issue_id
+        FROM issue_thread_interactions
+        INNER JOIN issues ON issues.id = issue_thread_interactions.issue_id
+        WHERE issue_thread_interactions.company_id = ${companyId}
+          AND issue_thread_interactions.status = 'pending'
+          AND issue_thread_interactions.addressee_user_id = ${query.userId}
+          AND ${readCondition}
+        UNION
+        SELECT issues.id::text AS issue_id
+        FROM issues
+        WHERE issues.company_id = ${companyId}
+          AND issues.assignee_user_id = ${query.userId}
+          AND issues.status NOT IN ('done', 'cancelled', 'canceled', 'closed')
+          AND ${readCondition}
+        UNION
+        SELECT unnest(
+          COALESCE(
+            (SELECT array_agg(issue_approvals.issue_id::text)
+             FROM approvals
+             INNER JOIN issue_approvals ON issue_approvals.approval_id = approvals.id
+               AND issue_approvals.company_id = approvals.company_id
+             WHERE approvals.company_id = ${companyId}
+               AND approvals.status = 'pending'
+               AND (
+                 approvals.payload->'requiredUserIds' ? ${query.userId}
+                 OR approvals.payload->'requiredVoterIds' ? ${query.userId}
+                 OR approvals.payload->>'boardUserId' = ${query.userId}
+                 OR approvals.payload->>'requiredUserId' = ${query.userId}
+                 OR (
+                   approvals.payload->'requiredUserIds' IS NULL
+                   AND approvals.payload->'requiredVoterIds' IS NULL
+                   AND approvals.payload->>'boardUserId' IS NULL
+                   AND approvals.payload->>'requiredUserId' IS NULL
+                 )
+               )),
+            ARRAY[]::text[]
+          )
+        ) AS issue_id
+      `);
+      for (const row of actionRows as unknown as Array<{ issue_id: string | null }>) {
+        if (row.issue_id) actionIssueIds.add(row.issue_id);
+      }
+    } catch {
+      res.status(503).json({
+        companyId,
+        userId: query.userId,
+        code: "attention_unavailable",
+        error: "Attention actions are unavailable",
+        nativeApprovalsUrl: "/approvals",
+      });
+      return;
+    }
+
+    let rows = participationRows;
+    if (requestedView === "action" || requestedView === "all") {
+      const participationIds = new Set(participationRows.map((row) => row.id));
+      const missingIds = [...actionIssueIds].filter((id) => !participationIds.has(id));
+      if (missingIds.length > 0) {
+        const companyRows = await issuesSvc.list(companyId, {
+          readCondition,
+          status: query.status,
+          limit: ISSUE_LIST_DEFAULT_LIMIT,
+        });
+        const wanted = new Set(missingIds);
+        rows = [...participationRows, ...companyRows.filter((row) => wanted.has(row.id))];
+      }
+      if (requestedView === "action") rows = rows.filter((row) => actionIssueIds.has(row.id));
+    } else if (requestedView === "observing") {
+      rows = participationRows.filter((row) => !actionIssueIds.has(row.id));
+    }
+
     const [decisions, standardTrust] = await Promise.all([
       access.decideReads(req.actor, rows.map((issue) => ({
         type: "issue" as const,
@@ -4814,7 +4900,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         assigneeUserId: issue.assigneeUserId,
         status: issue.status,
       }))),
-      isStandardTrustRequest(db, req, req.actor.companyId),
+      isStandardTrustRequest(db, req, companyId),
     ]);
 
     res.json(
