@@ -69,6 +69,7 @@ import { reportProgressAction } from "./report-progress.js";
 import { requestApprovalAction } from "./request-approval.js";
 import { requestHumanInputAction } from "./request-human-input.js";
 import { requestReviewAction } from "./request-review.js";
+import { requestManagerReviewAction } from "./request-manager-review.js";
 import { scheduleWakeAction } from "./schedule-wake.js";
 import { searchTasksAction } from "./search-tasks.js";
 import { setDependenciesAction } from "./set-dependencies.js";
@@ -162,6 +163,7 @@ export const PAPERCLIP_PROTOCOL_ACTIONS = deepFreezeProtocolAction([
   reportProgressAction,
   requestApprovalAction,
   requestHumanInputAction,
+  requestManagerReviewAction,
   requestReviewAction,
   scheduleWakeAction,
   searchTasksAction,

@@ -357,6 +357,24 @@ export const queryKeys = {
         limit,
         userId,
       ] as const,
+    listMineByMeViewIndex: (
+      companyId: string,
+      userId: string | null,
+      view: "action" | "observing" | "all" | "participated",
+      limit: number = 100,
+    ) =>
+      [
+        "issues",
+        companyId,
+        "mine-by-me",
+        "view",
+        view,
+        "index",
+        "with-routine-executions",
+        "live-descendant-summary",
+        limit,
+        userId,
+      ] as const,
     listTouchedByMe: (companyId: string) =>
       ["issues", companyId, "touched-by-me"] as const,
     listUnreadTouchedByMe: (companyId: string) =>

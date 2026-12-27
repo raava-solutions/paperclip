@@ -30,6 +30,7 @@ export type CapabilitySemanticOperationId =
   | "answer_status_question"
   | "write_document"
   | "request_human_input"
+  | "request_manager_review"
   | "register_deliverable"
   | "finish_task"
   | "block_task"

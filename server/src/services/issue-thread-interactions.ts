@@ -166,7 +166,8 @@ import {
 } from "@paperclipai/shared";
 import { z } from "zod";
 import { logger } from "../middleware/logger.js";
-import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import { escalationPolicyService } from "./escalation-policy.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { withTelemetryCompany } from "../telemetry-company-scope.js";
 import {
@@ -500,6 +501,7 @@ export const DEFAULT_RESOLVER_POLICY_BY_KIND: Record<
   request_item_verdicts: "anyone",
   request_decision_view: "anyone",
   connection_intent: "human_only",
+  manager_review: "designated_manager",
   suggest_routine: "human_only",
   recommend_routine_template: "human_only",
   propose_responsibility_bar: "human_only",
@@ -514,6 +516,7 @@ const RESOLVER_POLICY_RESTRICTION_RANK: Record<
   anyone: 0,
   not_creator: 1,
   human_only: 2,
+  designated_manager: 3,
 };
 
 export function resolveInteractionPolicy(args: {
@@ -557,6 +560,84 @@ export function resolveInteractionPolicy(args: {
     resolverPolicyProvenance,
     effectiveResolverPolicySource,
   } as const;
+}
+
+export type EscalationCreateCheckInput = {
+  kind: IssueThreadInteractionKind;
+  resolverPolicy?: IssueThreadInteractionResolverPolicy | null;
+  addresseeAgentId?: string | null;
+  addresseeUserId?: string | null;
+  payload?: unknown;
+};
+
+/**
+ * Single enforcement gate for every agent-authored interaction creation path
+ * (REST, /ask, /confirm, runner tools and nested service callers). It runs
+ * before any interaction row, comment, wait-state or wake is written.
+ */
+export async function assertEscalationInteractionCreationAllowed(
+  db: Pick<Db, "select" | "insert">,
+  issue: { id: string; companyId: string; responsibleUserId?: string | null },
+  input: EscalationCreateCheckInput,
+  actor: { agentId?: string | null },
+): Promise<{ addresseeUserId: string | null }> {
+  let addresseeUserId = input.addresseeUserId ?? null;
+  if (!actor.agentId || actor.agentId === "system") {
+    return { addresseeUserId };
+  }
+  const policy = await escalationPolicyService(db as Db).getEffective(issue.companyId);
+  if (policy.mode !== "enforce") return { addresseeUserId };
+  const policies = escalationPolicyService(db as Db);
+  const audit = async (reason: string) => {
+    await policies.logAudit({
+      companyId: issue.companyId,
+      issueId: issue.id,
+      actorType: "agent",
+      actorId: actor.agentId ?? null,
+      action: "interaction_create_denied",
+      reason,
+      policyGeneration: policy.generation,
+    });
+  };
+  const requested = input.resolverPolicy
+    ? normalizeIssueThreadInteractionResolverPolicy(input.resolverPolicy)
+    : undefined;
+  if (input.kind === "ask_user_questions" && requested === "human_only") {
+    await audit("invalid_interaction");
+    throw badRequest("Supply one valid interaction kind and at most one addressee.", {
+      code: "invalid_interaction",
+    });
+  }
+  if (input.addresseeAgentId && addresseeUserId) {
+    await audit("invalid_interaction");
+    throw badRequest("Supply one valid interaction kind and at most one addressee.", {
+      code: "invalid_interaction",
+    });
+  }
+  if (input.addresseeAgentId) {
+    await audit("manager_route_required");
+    throw forbidden("Use the designated next manager and designated_manager policy.", {
+      code: "manager_route_required",
+    });
+  }
+  const isExecutive = actor.agentId === policy.executiveAgentId;
+  if (!isExecutive) {
+    await audit("human_route_forbidden");
+    throw forbidden("Send a manager_review to your department lead or executive.", {
+      code: "human_route_forbidden",
+    });
+  }
+  if (!addresseeUserId) {
+    const responsible = issue.responsibleUserId ?? null;
+    if (!responsible) {
+      await audit("route_unavailable");
+      throw unprocessable("Ask a company administrator to repair the escalation route.", {
+        code: "route_unavailable",
+      });
+    }
+    addresseeUserId = responsible;
+  }
+  return { addresseeUserId };
 }
 
 function resolverActor(actor: InteractionActor) {
@@ -6027,7 +6108,7 @@ export function issueThreadInteractionService(
         .from(companies)
         .where(eq(companies.id, issue.companyId))
         .then((rows) => rows[0]?.interactionResolverGovernance ?? {});
-      const policy = resolveInteractionPolicy({
+      let policy = resolveInteractionPolicy({
         kind: data.kind,
         requested: data.resolverPolicy,
         governance,
@@ -6038,15 +6119,72 @@ export function issueThreadInteractionService(
           data.kind === "request_confirmation" &&
           data.payload.secretProposal !== undefined,
       });
-      const normalizedData = {
-        ...data,
+      const normalizedData = Object.assign(data, {
         resolverPolicy: policy.requestedResolverPolicy,
-      };
+      });
 
       if (normalizedData.addresseeAgentId && normalizedData.addresseeUserId) {
-        throw unprocessable(
-          "An issue-thread interaction cannot address both an agent and a user",
-        );
+        throw badRequest("Supply one valid interaction kind and at most one addressee.", {
+          code: "invalid_interaction",
+        });
+      }
+
+      const protectedEffect =
+        (normalizedData.kind === "request_confirmation" &&
+          (normalizedData.payload.toolAction !== undefined ||
+            normalizedData.payload.secretProposal !== undefined ||
+            normalizedData.payload.projectGitAuthorization !== undefined ||
+            normalizedData.payload.qualityReview !== undefined)) ||
+        (normalizedData.kind === "request_item_verdicts" &&
+          normalizedData.payload.items.some((item) => item.qualityReview !== undefined)) ||
+        (normalizedData.kind as string) === "connection_intent";
+      if (
+        normalizedData.kind === "request_confirmation" &&
+        (normalizedData.payload.toolAction !== undefined ||
+          normalizedData.payload.secretProposal !== undefined) &&
+        normalizedData.addresseeAgentId
+      ) {
+        throw badRequest("Protected confirmations cannot be addressed to agents.", {
+          code: "invalid_interaction",
+        });
+      }
+      if (
+        protectedEffect &&
+        normalizedData.addresseeAgentId
+      ) {
+        throw unprocessable("Use the original human approval workflow.", {
+          code: "protected_gate_required",
+        });
+      }
+      if (protectedEffect) {
+        normalizedData.resolverPolicy = "human_only";
+      }
+      const escalationCheck = await assertEscalationInteractionCreationAllowed(
+        db,
+        issue,
+        {
+          kind: normalizedData.kind,
+          resolverPolicy: normalizedData.resolverPolicy,
+          addresseeAgentId: normalizedData.addresseeAgentId ?? null,
+          addresseeUserId: normalizedData.addresseeUserId ?? null,
+          payload: normalizedData.payload,
+        },
+        { agentId: actor.agentId ?? null },
+      );
+      if (!normalizedData.addresseeUserId && escalationCheck.addresseeUserId) {
+        normalizedData.addresseeUserId = escalationCheck.addresseeUserId;
+      }
+      if (
+        normalizedData.addresseeUserId &&
+        !normalizedData.addresseeAgentId &&
+        RESOLVER_POLICY_RESTRICTION_RANK[policy.effectiveResolverPolicy] <
+          RESOLVER_POLICY_RESTRICTION_RANK.human_only
+      ) {
+        policy = {
+          ...policy,
+          effectiveResolverPolicy: "human_only",
+          effectiveResolverPolicySource: "requested",
+        };
       }
 
       if (normalizedData.addresseeAgentId) {
@@ -6387,7 +6525,9 @@ export function issueThreadInteractionService(
               kind: data.kind,
               status: "pending",
               continuationPolicy: data.continuationPolicy,
-              requestedResolverPolicy: policy.requestedResolverPolicy,
+              requestedResolverPolicy: (usedDeprecatedResolverPolicyAlias && data.resolverPolicy
+                ? data.resolverPolicy
+                : policy.requestedResolverPolicy) as typeof policy.requestedResolverPolicy,
               effectiveResolverPolicy: policy.effectiveResolverPolicy,
               resolverPolicyProvenance: policy.resolverPolicyProvenance,
               effectiveResolverPolicySource:

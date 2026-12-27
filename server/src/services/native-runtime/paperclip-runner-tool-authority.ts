@@ -83,6 +83,7 @@ import { ToolGatewayHttpError } from "../tool-gateway.js";
 import { formatAssignedToolGatewayError, type createAssignedMcpTools } from "./assigned-mcp-tools.js";
 import { CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES, captureRunnerToolResult, fitRunnerToolResultPage, READ_TOOL_RESULT, READ_TOOL_RESULT_DEFINITION, readToolResultSchema, RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
 import { assertAssignableAgent } from "../agent-assignability.js";
+import { escalationRoutingService } from "../escalation-routing.js";
 import { approvalReadSqlCondition, canActorReadApproval, authorizationService, authorizationServiceWithRetainedRows, issueReadPrivacySelection, issueReadSqlCondition, type AuthorizationActor } from "../authorization.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { issueWithinResolvedLowTrustBoundary } from "../low-trust-runtime-containment.js";
@@ -233,7 +234,7 @@ const IMPLEMENTED_OPERATIONS = new Set<string>([
   "read_agent_instructions", "update_agent_instructions", "get_agent_instruction_history", "restore_agent_instructions",
   "search_api", "call_api", "hire_agent",
   "get_task_context", "get_task_history", "search_tasks", "report_progress", "set_task_title", "set_task_monitor",
-  "request_human_input",
+  "request_human_input", "request_manager_review",
   "get_workspace", "list_workspaces", "select_workspace", "prepare_repository", "create_skill", "update_skill", "update_skill_details", "create_task", "reassign_task", "set_dependencies", "create_project", "list_project_repositories", "list_projects", "register_deliverable",
   "list_documents", "read_document", "list_document_revisions", "write_document",
   "list_agents", "get_agent", "list_approvals", "get_approval", "get_approval_context",
@@ -1715,6 +1716,7 @@ export class PaperclipRunnerToolAuthority {
       case "send_chat_message": return this.#sendChatMessage(input, this.#privacyActor(context.run));
       case "request_human_input": return this.#requestHumanInput(input,
         (await captureRunIdentityWithRetry(this.db, this.binding, { readScope: "identity" })).context?.id ?? null);
+      case "request_manager_review": return this.#requestManagerReview(input);
       case "create_task": return this.#createTask(input,
         (await captureRunIdentityWithRetry(this.db, this.binding, { readScope: "identity" })).context?.id ?? null);
       case "reassign_task": return this.#reassignTask(input);
@@ -4847,6 +4849,37 @@ export class PaperclipRunnerToolAuthority {
       await this.binding.assertBridgeAuthority?.(tx);
     }
     return context;
+  }
+
+  async #requestManagerReview(input: Record<string, unknown>): Promise<unknown> {
+    const idempotencyKey = requiredString(input.idempotencyKey);
+    const addresseeAgentId = requiredString(input.addresseeAgentId);
+    const purpose = requiredString(input.purpose);
+    if (purpose !== "advice" && purpose !== "human_referral") {
+      throw unprocessable("purpose must be advice or human_referral");
+    }
+    const prompt = requiredString(input.prompt);
+    if (prompt.length > 1000) throw unprocessable("prompt must be at most 1000 characters");
+    const targetRevisionId = nullableProviderId(input.targetRevisionId);
+    const result = await escalationRoutingService(this.db).createManagerReview({
+      companyId: this.binding.companyId,
+      issueId: this.binding.issueId,
+      actorAgentId: this.binding.agentId,
+      actorRunId: this.binding.runId,
+      body: {
+        kind: "manager_review",
+        resolverPolicy: "designated_manager",
+        addresseeAgentId,
+        idempotencyKey,
+        continuationPolicy: "wake_assignee",
+        payload: {
+          purpose,
+          prompt,
+          ...(targetRevisionId === null ? {} : { targetRevisionId }),
+        },
+      },
+    });
+    return result.body;
   }
 
   async #requestHumanInput(input: Record<string, unknown>, identityContextId: string | null, receiptOnly = false): Promise<unknown> {

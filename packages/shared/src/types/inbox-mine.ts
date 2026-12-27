@@ -17,4 +17,7 @@ export interface InboxMineSnapshot {
   failureIssueIds: string[];
   failureError?: InboxSourceError;
   contextError?: InboxSourceError;
+  view?: "action" | "observing" | "all" | "participated";
+  actionableIssueCount?: number;
+  standaloneApprovalIds?: string[];
 }

@@ -30,6 +30,8 @@ import { notifyUnsafeWorkspaceExportRecovery } from "../services/unsafe-workspac
 import { notifyChatInboundWakeNotices } from "../services/chat-inbound-wake-notice-notifications.js";
 import { completeIssueCommentReceipt } from "../services/issue-comment-receipt.js";
 import { readInboxMine } from "../services/inbox-mine-read.js";
+import { escalationPolicyService } from "../services/escalation-policy.js";
+import { escalationRoutingService } from "../services/escalation-routing.js";
 import { readPreloadedHeartbeatRunRedactions } from "../services/heartbeat/run-state.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { INBOX_MINE_ISSUE_STATUS_FILTER, latestFailedRunsByAgent } from "@paperclipai/shared";
@@ -494,6 +496,7 @@ import {
   type ParentPlacement,
 } from "../services/issue-hierarchy.js";
 import {
+  approvalReadSqlCondition,
   authorizationDeniedDetails,
   issueReadSqlCondition,
   resolveBoardIssueReadShape,
@@ -9831,12 +9834,24 @@ export function issueRoutes(
     const timing = createInboxMineTiming();
     assertBoard(req);
     assertCompanyAccess(req, companyId);
-    if (Object.keys(req.query).length > 0) {
-      res.status(400).json({ error: "The Mine snapshot does not accept query parameters" });
+    const queryKeys = Object.keys(req.query);
+    if (queryKeys.some((key) => key !== "view")) {
+      res.status(400).json({ error: "The Mine snapshot accepts only the view query parameter" });
+      return;
+    }
+    const rawView = req.query.view;
+    if (Array.isArray(rawView)) {
+      res.status(400).json({ error: "view must be one of action, observing, all, or participated" });
+      return;
+    }
+    if (rawView !== undefined && (typeof rawView !== "string" || !["action", "observing", "all", "participated"].includes(rawView))) {
+      res.status(400).json({ error: "view must be one of action, observing, all, or participated" });
       return;
     }
     const userId = req.actor.userId;
     if (!userId) throw new HttpError(401, "A signed-in user is required");
+    const escalationPolicy = await escalationPolicyService(db).getEffective(companyId);
+    const requestedView = (rawView as "action" | "observing" | "all" | "participated" | undefined) ?? escalationPolicy.mineDefault;
     const [readCondition, canReadCompanyScope] = await timing.time("access", () => Promise.all([
       issueReadSqlCondition(db, req.actor),
       actorCanReadCompanyScope(req, companyId),
@@ -9856,11 +9871,150 @@ export function issueRoutes(
       if (prepared.kind !== "compact") throw new Error("Expected compact inbox rows");
       return prepared.body;
     };
-    const requestKey = issueListRequestKey({ req, companyId, normalizedQuery: { view: "mine-snapshot" }, route: "GET /api/companies/:companyId/inbox/mine" });
+    const authVersion = shortHash(stableJson({
+      source: req.actor.source ?? null,
+      isInstanceAdmin: req.actor.type === "board" ? Boolean(req.actor.isInstanceAdmin) : false,
+      companyIds: req.actor.companyIds ?? [],
+      memberships: req.actor.memberships ?? [],
+      keyId: req.actor.keyId ?? null,
+    }));
+    const requestKey = issueListRequestKey({
+      req,
+      companyId,
+      normalizedQuery: { view: "mine-snapshot", requestedView, authVersion },
+      route: "GET /api/companies/:companyId/inbox/mine",
+    });
     const coordinated = await coordinateIssueListGet({
       req, companyId, requestKey, allowTtlCache: false, retireOnCompanyChange: true, diagnostics: opts.issueListDiagnostics,
       compute: async () => {
-        const body = { companyId, userId, ...await readInboxMine({
+        let attentionUnavailable = false;
+        const actionReasonsByIssue = new Map<string, string[]>();
+        const standaloneApprovalIds: string[] = [];
+        const mandatoryApprovalIssueIds = new Set<string>();
+        const approvalReadCond = await approvalReadSqlCondition(db, req.actor, readCondition);
+        const approvalTypeAllowedCache = new Map<string, boolean>();
+        const approvalTypeAllowed = async (type: string) => {
+          const cached = approvalTypeAllowedCache.get(type);
+          if (cached !== undefined) return cached;
+          const allowed = type === "hire_agent"
+            ? await access.canUser(companyId, userId, "agents:create")
+            : await access.decide({
+                actor: req.actor,
+                action: "company_scope:read",
+                resource: { type: "company", companyId },
+              }).then((decision) => decision.allowed);
+          approvalTypeAllowedCache.set(type, allowed);
+          return allowed;
+        };
+        const addAction = (issueId: string, reason: string) => {
+          const existing = actionReasonsByIssue.get(issueId) ?? [];
+          if (!existing.includes(reason)) existing.push(reason);
+          actionReasonsByIssue.set(issueId, existing);
+        };
+        try {
+          await (async () => {
+            const actionSourceRows = await db.execute(sql`
+              SELECT 'interaction'::text AS source, issue_thread_interactions.issue_id::text AS issue_id,
+                issue_thread_interactions.kind::text AS kind, issue_thread_interactions.payload AS payload,
+                NULL::text AS approval_id, NULL::jsonb AS linked_issue_ids
+              FROM issue_thread_interactions
+              INNER JOIN issues ON issues.id = issue_thread_interactions.issue_id
+              WHERE issue_thread_interactions.company_id = ${companyId}
+                AND issue_thread_interactions.status = 'pending'
+                AND issue_thread_interactions.addressee_user_id = ${userId}
+                AND ${readCondition}
+              UNION ALL
+              SELECT 'approval'::text AS source, NULL::text AS issue_id, approvals.type::text AS kind, approvals.payload AS payload,
+                approvals.id::text AS approval_id,
+                (SELECT jsonb_agg(issue_approvals.issue_id::text)
+                 FROM issue_approvals
+                 WHERE issue_approvals.company_id = approvals.company_id
+                   AND issue_approvals.approval_id = approvals.id) AS linked_issue_ids
+              FROM approvals
+              WHERE approvals.company_id = ${companyId}
+                AND approvals.status = 'pending'
+                AND ${approvalReadCond}
+              UNION ALL
+              SELECT 'assignment'::text AS source, issues.id::text AS issue_id, issues.status::text AS kind, NULL::jsonb AS payload,
+                NULL::text AS approval_id, NULL::jsonb AS linked_issue_ids
+              FROM issues
+              WHERE issues.company_id = ${companyId}
+                AND issues.assignee_user_id = ${userId}
+                AND ${readCondition}
+            `);
+            for (const rawRow of actionSourceRows as unknown as Array<Record<string, unknown>>) {
+              if (rawRow.source === "interaction") {
+                const payload = (rawRow.payload ?? {}) as Record<string, unknown>;
+                if (rawRow.kind === "request_confirmation" && payload.qualityReview) addAction(String(rawRow.issue_id), "review");
+                else addAction(String(rawRow.issue_id), "response");
+              } else if (rawRow.source === "approval") {
+                if (!(await approvalTypeAllowed(String(rawRow.kind ?? "")))) continue;
+                const linkedIssueIds = Array.isArray(rawRow.linked_issue_ids) ? rawRow.linked_issue_ids as string[] : [];
+                if (linkedIssueIds.length === 0) {
+                  const approvalId = String(rawRow.approval_id);
+                  if (!standaloneApprovalIds.includes(approvalId)) standaloneApprovalIds.push(approvalId);
+                } else {
+                  for (const linkedIssueId of linkedIssueIds) {
+                    mandatoryApprovalIssueIds.add(linkedIssueId);
+                    addAction(linkedIssueId, "approval");
+                  }
+                }
+              } else if (rawRow.source === "assignment") {
+                const status = String(rawRow.kind ?? "");
+                if (["done", "cancelled", "canceled", "closed"].includes(status)) continue;
+                addAction(String(rawRow.issue_id), status === "blocked" ? "blocker" : "assignment");
+              }
+            }
+          })();
+        } catch (error) {
+          logger.warn({ err: error, companyId }, "inbox action source read failed");
+          attentionUnavailable = true;
+        }
+        if (attentionUnavailable) {
+          return {
+            kind: "inbox" as const,
+            body: {
+              companyId,
+              userId,
+              code: "attention_unavailable",
+              error: "Attention actions are unavailable",
+              nativeApprovalsUrl: "/approvals",
+            } as Record<string, unknown>,
+            serverTimingPhases: timing.phases(),
+          };
+        }
+        const actionIssueIds = [...actionReasonsByIssue.keys()];
+        const rawActionRows = actionIssueIds.length === 0 ? [] : await readCompact({
+          readCondition,
+          issueIds: actionIssueIds,
+          inboxArchivedByUserId: userId,
+          listProjection: "index",
+          sortField: "updated",
+          sortDir: "desc",
+          limit: Math.min(Math.max(actionIssueIds.length, 100), 5000),
+          includeRoutineExecutions: true,
+        }, "index");
+        const actionRowsById = new Map(rawActionRows.map((row) => [row.id, row]));
+        const archivedMandatoryIds = [...mandatoryApprovalIssueIds].filter((id) => actionReasonsByIssue.has(id) && !actionRowsById.has(id));
+        if (archivedMandatoryIds.length > 0) {
+          const mandatoryRows = await readCompact({
+            readCondition,
+            issueIds: archivedMandatoryIds,
+            listProjection: "index",
+            sortField: "updated",
+            sortDir: "desc",
+            limit: Math.min(archivedMandatoryIds.length, 5000),
+            includeRoutineExecutions: true,
+          }, "index");
+          for (const row of mandatoryRows) actionRowsById.set(row.id, row);
+        }
+        const actionRows = [...actionRowsById.values()];
+        const readableActionIds = new Set(actionRows.map((row) => row.id));
+        for (const issueId of actionIssueIds) {
+          if (!readableActionIds.has(issueId)) actionReasonsByIssue.delete(issueId);
+        }
+        const actionableIssueCount = actionReasonsByIssue.size;
+        const rawBody = { companyId, userId, ...await readInboxMine({
           loadIssues: (issueOpts) => timing.time("issues", () => readCompact(listFilters, "index", {
             timePhase: timing.listPhases,
             ...(canReadCompanyScope && issueOpts?.onPageRows
@@ -9905,6 +10059,63 @@ export function issueRoutes(
             };
           },
         }) };
+        const participationIssues = (rawBody.issues ?? []) as Array<Record<string, unknown>>;
+        const participationIds = new Set(participationIssues.map((row) => String(row.id)));
+        const extraActionRows = actionRows.filter((row) => !participationIds.has(String(row.id))) as Array<Record<string, unknown>>;
+        const mergedIssues = requestedView === "participated"
+          ? participationIssues
+          : [...participationIssues, ...extraActionRows].sort((a, b) => {
+              const aUpdated = new Date(String(a.updatedAt ?? 0)).getTime();
+              const bUpdated = new Date(String(b.updatedAt ?? 0)).getTime();
+              if (bUpdated !== aUpdated) return bUpdated - aUpdated;
+              return String(a.id).localeCompare(String(b.id));
+            });
+        const filteredIssuesAll = requestedView === "action"
+          ? mergedIssues.filter((row) => actionReasonsByIssue.has(String(row.id)))
+          : requestedView === "observing"
+            ? mergedIssues.filter((row) => !actionReasonsByIssue.has(String(row.id)))
+            : mergedIssues;
+        const filteredIssues = filteredIssuesAll.slice(0, 100);
+        const returnedIds = new Set(filteredIssues.map((row) => String(row.id)));
+        const attentionByIssueId: Record<string, { state: "action" | "observing"; reasons: string[] }> = {};
+        for (const issue of filteredIssues) {
+          const issueId = String(issue.id);
+          const reasons = actionReasonsByIssue.get(issueId);
+          if (reasons && reasons.length > 0) {
+            const order = ["approval", "response", "review", "blocker", "assignment"];
+            attentionByIssueId[issueId] = {
+              state: "action",
+              reasons: order.filter((reason) => reasons.includes(reason)),
+            };
+          } else if (requestedView !== "action") {
+            attentionByIssueId[issueId] = { state: "observing", reasons: ["participation"] };
+          }
+        }
+        const restrictAuxiliary = requestedView === "action" || requestedView === "observing";
+        const contextIssues = restrictAuxiliary
+          ? ((rawBody.contextIssues ?? []) as Array<Record<string, unknown>>).filter((row) => returnedIds.has(String(row.id)))
+          : rawBody.contextIssues;
+        const failureRuns = restrictAuxiliary
+          ? ((rawBody.failureRuns ?? []) as Array<Record<string, unknown>>).filter((run) => {
+              const issueId = run.issueId ?? (run.contextSnapshot as Record<string, unknown> | undefined)?.issueId;
+              return typeof issueId === "string" && returnedIds.has(issueId);
+            })
+          : rawBody.failureRuns;
+        const failureIssueIds = restrictAuxiliary
+          ? ((rawBody.failureIssueIds ?? []) as string[]).filter((issueId) => returnedIds.has(issueId))
+          : rawBody.failureIssueIds;
+        const body = {
+          ...rawBody,
+          issues: filteredIssues,
+          contextIssues,
+          failureRuns,
+          failureIssueIds,
+          attentionByIssueId,
+          actionableIssueCount,
+          standaloneApprovalIds,
+          standaloneApprovalCount: standaloneApprovalIds.length,
+          view: requestedView,
+        };
         // Requests that coalesce onto this read report its phases too.
         return { kind: "inbox" as const, body, serverTimingPhases: timing.phases() };
       },
@@ -9919,6 +10130,10 @@ export function issueRoutes(
       res.status(429).json({ error: "Too many concurrent issue-list requests for this actor/client", retryAfterSeconds: coordinated.retryAfterSeconds ?? 1 });
       return;
     }
+    if ((coordinated.response.body as Record<string, unknown>).code === "attention_unavailable") {
+      res.status(503).json(coordinated.response.body);
+      return;
+    }
     const serializedBody = JSON.stringify(coordinated.response.body);
     logIssueListRequest({ req, res, companyId, requestKey, startedAt, cacheStatus: coordinated.cacheStatus,
       bodyBytes: Buffer.byteLength(serializedBody, "utf8"), etagOutcome: "none", identicalInFlightCount: coordinated.identicalInFlightCount });
@@ -9929,10 +10144,6 @@ export function issueRoutes(
     assertAuthenticated(req);
     assertBoard(req);
     if (!req.actor.userId) throw new HttpError(401, "A signed-in user is required");
-    if (Object.keys(req.query).length > 0) {
-      res.status(400).json({ error: "The Mine snapshot does not accept query parameters" });
-      return;
-    }
     const normalizedPrefix = String(req.params.companyPrefix ?? "").trim().toUpperCase();
     if (!normalizedPrefix || normalizedPrefix.length > 32) {
       res.status(404).json({ error: "Company not found" });
@@ -20373,8 +20584,46 @@ export function issueRoutes(
     );
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
-    const interactions =
+    const baseInteractions =
       await issueThreadInteractionService(db).listForIssue(issue.id, issue);
+    const managerHops = await escalationRoutingService(db).listManagerReviewHops(issue.companyId, issue.id);
+    const managerInteractions = managerHops.map((hop) => ({
+      id: hop.id,
+      companyId: hop.companyId,
+      issueId: hop.issueId,
+      kind: "manager_review",
+      status: hop.status,
+      continuationPolicy: "wake_assignee",
+      requestedResolverPolicy: "designated_manager",
+      effectiveResolverPolicy: "designated_manager",
+      resolverPolicyProvenance: "explicit",
+      effectiveResolverPolicySource: "requested",
+      title: null,
+      summary: hop.prompt,
+      payload: {
+        version: 1,
+        purpose: hop.purpose,
+        prompt: hop.prompt,
+        ...(hop.targetRevisionId ? { targetRevisionId: hop.targetRevisionId } : {}),
+      },
+      result: hop.status === "pending" ? null : {
+        version: hop.version,
+        decision: hop.status,
+        note: hop.decisionNote ?? undefined,
+      },
+      addresseeAgentId: hop.addresseeAgentId,
+      addresseeUserId: null,
+      createdByAgentId: hop.originSenderAgentId,
+      createdByUserId: null,
+      resolvedByAgentId: hop.resolvedByAgentId,
+      resolvedByUserId: null,
+      resolvedAt: hop.resolvedAt,
+      dismissedAt: null,
+      dismissedByUserId: null,
+      createdAt: hop.createdAt,
+      updatedAt: hop.updatedAt,
+    }));
+    const interactions = [...baseInteractions, ...managerInteractions] as typeof baseInteractions;
     if (req.actor.type === "agent" && req.actor.agentId && req.actor.runId) {
       await recordDeclinedInteractionRead(db, { companyId: issue.companyId, agentId: req.actor.agentId, runId: req.actor.runId,
         issue, interactions: interactions as Parameters<typeof recordDeclinedInteractionRead>[1]["interactions"] })
@@ -20389,7 +20638,6 @@ export function issueRoutes(
 
   router.post(
     "/issues/:id/interactions",
-    validate(createIssueThreadInteractionSchema),
     async (req, res) => {
       const id = req.params.id as string;
       const issue = await getAccessibleResource(
@@ -20406,6 +20654,37 @@ export function issueRoutes(
           }))
         )
           return;
+      } else {
+        assertBoard(req);
+      }
+      if (req.body?.kind === "manager_review") {
+        if (req.actor.type !== "agent") {
+          throw forbidden("Only an authenticated agent can create a manager review", {
+            code: "human_route_forbidden",
+          });
+        }
+        if (await assertLowTrustControlPlaneDenied(req, res, issue.companyId, issue)) return;
+        const agentRunId = requireAgentRunId(req, res);
+        if (!agentRunId) return;
+        const routing = escalationRoutingService(db);
+        const result = await routing.createManagerReview({
+          companyId: issue.companyId,
+          issueId: issue.id,
+          actorAgentId: req.actor.agentId ?? null,
+          actorRunId: agentRunId,
+          body: req.body,
+        });
+        res.status(result.status).json(result.body);
+        return;
+      }
+      const parsedCreate = createIssueThreadInteractionSchema.safeParse(req.body);
+      if (!parsedCreate.success) {
+        throw badRequest("Supply one valid interaction kind and at most one addressee.", {
+          code: "invalid_interaction",
+        });
+      }
+      req.body = parsedCreate.data;
+      if (req.actor.type === "agent") {
         const isLowTrustAllowedHumanInteraction =
           (req.body.kind === "suggest_tasks" ||
             req.body.kind === "ask_user_questions" ||
@@ -20589,6 +20868,72 @@ export function issueRoutes(
       // The authenticated responding run already owns this turn. Do not enqueue
       // another self-wake or restart its session after it records the answer.
       res.json(result);
+    },
+  );
+
+  router.post(
+    "/issues/:id/interactions/:interactionId/manager-decision",
+    async (req, res) => {
+      const id = req.params.id as string;
+      const interactionId = req.params.interactionId as string;
+      const issue = await getAccessibleResource(
+        req,
+        res,
+        svc.getById(id),
+        "Issue not found",
+      );
+      if (!issue) return;
+      if (req.actor.type !== "agent") {
+        throw forbidden("The current resolver is not authorized for this request.", {
+          code: "resolver_forbidden",
+        });
+      }
+      if (
+        !(await assertAgentIssueMutationAllowed(req, res, issue, {
+          allowVisibleIssueWrite: true,
+        }))
+      )
+        return;
+      const runId = await assertAgentInteractionRunAttribution(req, res, issue);
+      if (runId === false) return;
+      const result = await escalationRoutingService(db).decide({
+        companyId: issue.companyId,
+        issueId: issue.id,
+        hopId: interactionId,
+        actorAgentId: req.actor.agentId ?? null,
+        actorRunId: runId,
+        body: req.body,
+        actorSource: req.actor.source ?? null,
+      });
+      res.status(result.status).json(result.body);
+    },
+  );
+
+  router.delete(
+    "/issues/:id/interactions/:interactionId/manager-review",
+    async (req, res) => {
+      const id = req.params.id as string;
+      const interactionId = req.params.interactionId as string;
+      const issue = await getAccessibleResource(
+        req,
+        res,
+        svc.getById(id),
+        "Issue not found",
+      );
+      if (!issue) return;
+      assertBoard(req);
+      if (!req.actor.userId || !(await access.canUser(issue.companyId, req.actor.userId, "users:manage_permissions"))) {
+        throw forbidden("Human company administrator authority required", {
+          code: "escalation_policy_admin_required",
+        });
+      }
+      const hop = await escalationRoutingService(db).withdrawHop({
+        companyId: issue.companyId,
+        issueId: issue.id,
+        hopId: interactionId,
+        actorUserId: req.actor.userId,
+      });
+      res.json({ id: hop.id, status: hop.status, version: hop.version });
     },
   );
 

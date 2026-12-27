@@ -37,6 +37,8 @@ import { subscriptionPriceSchema, mergeSubscriptionsSchema, CLOUD_TRIAL_INFERENC
 import { z } from "zod";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 import {
+  managerDecisionSchema,
+  escalationPolicyDocumentSchema,
   gitHubRepositoryPageQuerySchema,
   toggleAllGitHubRepositoriesSchema,
   createAiConnectionSchema,
@@ -4040,9 +4042,10 @@ registry.registerPath({
     query: z.object({
       userId: z.string().min(1).describe("The person's user id, such as the authorUserId of their message. Required."),
       status: z.string().optional().describe("Comma-separated task statuses; defaults to the Mine list statuses (cancelled excluded)."),
+      view: z.enum(["action", "observing", "all", "participated"]).optional().describe("Mine view; defaults to the company escalation policy mineDefault."),
     }),
   },
-  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 503: { description: "Attention sources are temporarily unavailable (code attention_unavailable)." } },
 });
 
 registry.registerPath({
@@ -4820,8 +4823,46 @@ registry.registerPath({
   tags: ["issues"],
   summary: "Get the user's initial Mine inbox and required task context",
   description: "User-only presentation read. Returns userId, issues, contextIssues, failureRuns and verified failureIssueIds. Uses the existing company, private-task, run-read and secret-redaction policies. Optional failureError or contextError retains successful task rows. The initial task page is bounded to 100 and failed-run history to 200. No query parameters are accepted. This GET shares issue-list coalescing and admission limits; it creates no work.",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    query: z.object({
+      view: z.enum(["action", "observing", "all", "participated"]).optional().describe("Mine view; defaults to the company escalation policy mineDefault (participated)."),
+    }),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 429: r.tooManyRequests, 503: { description: "Attention sources are temporarily unavailable (code attention_unavailable); approvals remain available at /approvals." } },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/escalation-policy",
+  tags: ["issues"],
+  summary: "Get the company escalation policy",
+  description: "Human company administrators only (users:manage_permissions). Returns the policy document and an ETag generation precondition for writes.",
   request: { params: z.object({ companyId: z.string() }) },
-  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 429: r.tooManyRequests },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/companies/{companyId}/escalation-policy",
+  tags: ["issues"],
+  summary: "Replace the company escalation policy",
+  description: "Human company administrators only (users:manage_permissions). Requires If-Match with the current ETag generation. Serializes concurrent writers and returns 412 stale_escalation_policy when the generation changed, 422 invalid_topology for an unrouteable policy, or 422 escalation_readiness_incomplete when enforcement is not ready.",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    body: jsonBody(escalationPolicyDocumentSchema),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 412: { description: "Stale policy generation" }, 422: { description: "Invalid topology or incomplete enforcement readiness" }, 428: { description: "If-Match required" } },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/escalation-policy/repair-queue",
+  tags: ["issues"],
+  summary: "List stale manager routing hops visible to the caller",
+  description: "Human company administrators only. Rows are filtered by the caller's issue read condition.",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
 });
 
 registry.registerPath({
@@ -9469,6 +9510,29 @@ registry.registerPath({
     403: r.forbidden,
     404: r.notFound,
   },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/issues/{id}/interactions/{interactionId}/manager-decision",
+  tags: ["issues"],
+  summary: "Advance or present a designated manager review hop",
+  description: "Authenticated agent run on a pending manager_review hop. Advances forward, presents natively with 202 presenting:true until a verified native receipt reconciles, or delegates ordinary human presentation through the issue-thread interaction service. Revalidates requester, target, expiry, revocation and policy generation.",
+  request: {
+    params: z.object({ id: z.string(), interactionId: z.string() }),
+    body: jsonBody(managerDecisionSchema),
+  },
+  responses: { 200: r.ok(), 202: { description: "Native presentation reserved; poll or await receipt reconciliation" }, 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: { description: "Stale review, target, route or quarantined receipt" } },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/issues/{id}/interactions/{interactionId}/manager-review",
+  tags: ["issues"],
+  summary: "Withdraw a pending manager review hop",
+  description: "Human company administrators only (users:manage_permissions). Fails with 409 stale_review when the hop is not pending or is presenting. Revocation failure is audited.",
+  request: { params: z.object({ id: z.string(), interactionId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: { description: "Hop no longer pending or currently presenting" } },
 });
 
 registry.registerPath({

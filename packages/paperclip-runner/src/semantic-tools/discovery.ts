@@ -28,7 +28,7 @@ const NAMESPACE: Readonly<Record<CapabilitySemanticOperationId, string>> = Objec
   get_task_context: "active_task", get_task_history: "active_task",
   list_documents: "documents", read_document: "documents", list_document_revisions: "documents",
   report_progress: "active_task", answer_status_question: "active_task", write_document: "documents",
-  request_human_input: "documents", register_deliverable: "documents", finish_task: "active_task",
+  request_human_input: "documents", request_manager_review: "governance", register_deliverable: "documents", finish_task: "active_task",
   block_task: "active_task", request_review: "active_task", search_tasks: "discovery",
   list_agents: "discovery", get_agent: "discovery",
   read_agent_instructions: "agent_instructions",

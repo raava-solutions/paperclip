@@ -304,10 +304,16 @@ function issueListSearchParams(filters?: IssueListFilters) {
 }
 
 export const issuesApi = {
-  inboxMine: (companyId: string, options?: RequestOptions) => {
-    const path = `/companies/${companyId}/inbox/mine`;
+  inboxMine: (
+    companyId: string,
+    options?: RequestOptions & { view?: "action" | "observing" | "all" | "participated" },
+  ) => {
+    const { view, ...requestOptions } = options ?? {};
+    const path = view
+      ? `/companies/${companyId}/inbox/mine?view=${view}`
+      : `/companies/${companyId}/inbox/mine`;
     detachInflightGet(path);
-    return api.get<InboxMineSnapshot>(path, { ...options, cache: "no-store" });
+    return api.get<InboxMineSnapshot>(path, { ...requestOptions, cache: "no-store" });
   },
   summaries: async (companyId: string, issueIds: readonly string[], options?: RequestOptions & { navigation?: boolean }): Promise<IssueSummary[]> => {
     if (issueIds.length > ISSUE_SUMMARIES_MAX_IDS) throw new Error("Too many issue summary IDs");

@@ -49,6 +49,7 @@ interface AgentLocalCliOptions extends BaseClientOptions {
 interface AgentInboxMineOptions extends BaseClientOptions {
   userId: string;
   status?: string;
+  view?: string;
 }
 
 interface AgentWakeOptions extends BaseClientOptions {
@@ -283,11 +284,13 @@ export function registerAgentCommands(program: Command): void {
       .description("List current agent inbox items touched or archived by a user")
       .requiredOption("--user-id <id>", "User ID")
       .option("--status <csv>", "Comma-separated issue statuses")
+      .option("--view <view>", "Mine view: action, observing, all, or participated")
       .action(async (opts: AgentInboxMineOptions) => {
         try {
           const ctx = resolveCommandContext(opts);
           const params = new URLSearchParams({ userId: opts.userId });
           if (opts.status) params.set("status", opts.status);
+          if (opts.view) params.set("view", opts.view);
           const rows = (await ctx.api.get<Issue[]>(`/api/agents/me/inbox/mine?${params.toString()}`)) ?? [];
           printOutput(rows, { json: ctx.json });
         } catch (err) {

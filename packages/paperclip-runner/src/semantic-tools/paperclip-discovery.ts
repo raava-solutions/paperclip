@@ -26,6 +26,7 @@ const NAMESPACE: Readonly<Record<PaperclipSemanticActionId, string>> =
     answer_status_question: "active_task",
     write_document: "documents",
     request_human_input: "documents",
+    request_manager_review: "governance",
     register_deliverable: "documents",
     finish_task: "active_task",
     block_task: "active_task",
