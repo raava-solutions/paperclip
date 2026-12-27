@@ -24,6 +24,14 @@ describeEmbeddedPostgres("escalation policy, manager routing and Mine views", ()
 
   async function seed(name: string) {
     const fixture = await seedCompanyWithBoardAccess(ctx.db, name);
+    await ctx.db.insert(authUsers).values({
+      id: fixture.userId,
+      name: "Escalation owner",
+      email: `owner-${randomUUID()}@example.test`,
+      emailVerified: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    }).onConflictDoNothing();
     const [executive, lead, specialist] = await Promise.all([
       addAgent(fixture.companyId, "executive"),
       addAgent(fixture.companyId, "lead"),
@@ -49,6 +57,8 @@ describeEmbeddedPostgres("escalation policy, manager routing and Mine views", ()
       adapterType: "process",
       status: "active",
       lifecycleState: "ready",
+      harnessVerifiedDigest: "v2:hmac-sha256:" + "a".repeat(64),
+      metadata: { adapterAuthAvailable: true },
       role: "engineer",
     }).returning();
     return agent!;

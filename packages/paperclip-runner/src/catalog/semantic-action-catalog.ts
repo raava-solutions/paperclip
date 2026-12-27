@@ -329,6 +329,25 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
     outputSchema: operationReceipt,
   }),
   descriptor({
+    operationId: "request_manager_review",
+    title: "Request manager review",
+    description:
+      "Create a durable manager review routed through the company's designated escalation path. Supply only the designated next manager as addresseeAgentId; use a fresh idempotencyKey for a different request.",
+    effect: "write",
+    allowedModes: ALL_MODES,
+    inputSchema: object(
+      {
+        ...idempotency,
+        addresseeAgentId: text("Designated next manager agent id.", 240),
+        purpose: { enum: ["advice", "human_referral"] },
+        prompt: text("Manager review prompt.", 1000),
+        targetRevisionId: nullableText("Optional bound document revision.", 240),
+      },
+      ["idempotencyKey", "addresseeAgentId", "purpose", "prompt"],
+    ),
+    outputSchema: operationReceipt,
+  }),
+  descriptor({
     operationId: "register_deliverable",
     title: "Register inspectable deliverable",
     description:

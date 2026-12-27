@@ -80,7 +80,7 @@ export const escalationHops = pgTable(
     ),
     predecessorUq: uniqueIndex("escalation_hops_predecessor_uq")
       .on(table.predecessorId)
-      .where(sql`${table.predecessorId} IS NOT NULL AND ${table.status} <> 'stale'`),
+      .where(sql`${table.predecessorId} IS NOT NULL`),
     requestKeyUq: uniqueIndex("escalation_hops_request_key_uq")
       .on(table.companyId, table.issueId, table.originSenderAgentId, table.idempotencyKey)
       .where(sql`${table.idempotencyKey} IS NOT NULL`),
@@ -89,6 +89,39 @@ export const escalationHops = pgTable(
       sql`${table.status} in ('pending', 'answered', 'returned', 'forwarded', 'presented', 'withdrawn', 'stale')`,
     ),
     versionCheck: check("escalation_hops_version_check", sql`${table.version} >= 1`),
+  }),
+);
+
+export const escalationPresentationJobs = pgTable(
+  "escalation_presentation_jobs",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    issueId: uuid("issue_id").notNull().references(() => issues.id, { onDelete: "cascade" }),
+    hopId: uuid("hop_id").notNull().references(() => escalationHops.id, { onDelete: "cascade" }),
+    operationId: text("operation_id").notNull(),
+    nativeType: text("native_type").notNull(),
+    status: text("status")
+      .$type<"pending" | "dispatched" | "acknowledged" | "quarantined">()
+      .notNull()
+      .default("pending"),
+    attempts: integer("attempts").notNull().default(0),
+    leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
+    receipt: jsonb("receipt").$type<Record<string, unknown> | null>(),
+    lastError: text("last_error"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    hopUq: uniqueIndex("escalation_presentation_jobs_hop_uq").on(table.hopId),
+    operationUq: uniqueIndex("escalation_presentation_jobs_operation_uq")
+      .on(table.companyId, table.operationId)
+      .where(sql`${table.operationId} IS NOT NULL`),
+    statusCheck: check(
+      "escalation_presentation_jobs_status_check",
+      sql`${table.status} in ('pending', 'dispatched', 'acknowledged', 'quarantined')`,
+    ),
+    attemptsCheck: check("escalation_presentation_jobs_attempts_check", sql`${table.attempts} >= 0`),
   }),
 );
 
@@ -102,8 +135,11 @@ export const escalationOutboxEvents = pgTable(
     eventType: text("event_type").notNull(),
     dedupeKey: text("dedupe_key").notNull(),
     payload: jsonb("payload").$type<Record<string, unknown>>().notNull().default({}),
-    status: text("status").$type<"pending" | "delivered" | "failed">().notNull().default("pending"),
+    status: text("status").$type<"pending" | "dispatching" | "delivered" | "failed">().notNull().default("pending"),
     attempts: integer("attempts").notNull().default(0),
+    claimedAt: timestamp("claimed_at", { withTimezone: true }),
+    nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }).notNull().defaultNow(),
+    lastError: text("last_error"),
     deliveredAt: timestamp("delivered_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },

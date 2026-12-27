@@ -292,6 +292,7 @@ export const ISSUE_THREAD_INTERACTION_KINDS = [
   "request_item_verdicts",
   "request_decision_view",
   "connection_intent",
+  "manager_review",
   // Server-authored offer to repeat a finished task as a routine
   // (experimental `enableResponsibilities`). Not creatable through the generic
   // interactions endpoint; see server/src/services/routine-suggestions.ts.
@@ -323,6 +324,7 @@ export const ISSUE_THREAD_INTERACTION_CANONICAL_RESOLVER_POLICIES = [
   "anyone",
   "not_creator",
   "human_only",
+  "designated_manager",
 ] as const;
 export type IssueThreadInteractionCanonicalResolverPolicy =
   (typeof ISSUE_THREAD_INTERACTION_CANONICAL_RESOLVER_POLICIES)[number];

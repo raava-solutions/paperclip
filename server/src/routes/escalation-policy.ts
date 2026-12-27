@@ -4,6 +4,7 @@ import { escalationPolicyDocumentSchema } from "@paperclipai/shared";
 import { badRequest, forbidden, HttpError, preconditionFailed, unauthorized } from "../errors.js";
 import { accessService, escalationPolicyService, logActivity } from "../services/index.js";
 import { assertAuthenticated, assertCompanyAccess, getActorInfo } from "./authz.js";
+import { issueReadSqlCondition } from "../services/authorization.js";
 
 function etagFor(generation: number) {
   return `"${generation}"`;
@@ -88,23 +89,24 @@ export function escalationPolicyRoutes(db: Db) {
         currentGeneration: previous.generation,
       });
     }
+    const actor = getActorInfo(req);
     const record = await policies.update(companyId, parsed.data, {
       expectedGeneration,
       updatedByUserId: userId,
-    });
-    const actor = getActorInfo(req);
-    await logActivity(db, {
-      companyId,
-      actorType: actor.actorType,
-      actorId: actor.actorId,
-      action: "escalation_policy.updated",
-      entityType: "escalation_policy",
-      entityId: companyId,
-      details: {
-        generation: record.generation,
-        previousMode: previous.mode,
-        mode: record.mode,
-        mineDefault: record.mineDefault,
+      onUpdated: async (tx) => {
+        await logActivity(tx as unknown as Db, {
+          companyId,
+          actorType: actor.actorType,
+          actorId: actor.actorId,
+          action: "escalation_policy.updated",
+          entityType: "escalation_policy",
+          entityId: companyId,
+          details: {
+            previousMode: previous.mode,
+            mode: parsed.data.mode,
+            mineDefault: parsed.data.mineDefault,
+          },
+        });
       },
     });
     res.setHeader("ETag", etagFor(record.generation));
@@ -115,7 +117,8 @@ export function escalationPolicyRoutes(db: Db) {
   router.get("/companies/:companyId/escalation-policy/repair-queue", async (req, res) => {
     const companyId = req.params.companyId as string;
     await assertHumanCompanyAdministrator(req, companyId);
-    res.json(await policies.repairQueue(companyId));
+    const readCondition = await issueReadSqlCondition(db, req.actor);
+    res.json(await policies.repairQueue(companyId, readCondition));
   });
 
   return router;

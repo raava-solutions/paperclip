@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { createIssueThreadInteractionSchema } from "./validators/issue.js";
 
 export const ESCALATION_POLICY_MODES = ["legacy", "observe", "enforce"] as const;
 export type EscalationPolicyMode = (typeof ESCALATION_POLICY_MODES)[number];
@@ -52,6 +53,40 @@ export const managerDecisionCommon = {
   note: z.string().trim().min(1).max(1000),
 };
 
+const createOptions = createIssueThreadInteractionSchema.options as unknown as Array<
+  z.ZodObject<z.ZodRawShape>
+>;
+function strictCreationOption(kind: string) {
+  const option = createOptions.find((candidate) => {
+    const kindSchema = candidate.shape.kind as z.ZodLiteral<string> | undefined;
+    return kindSchema?.value === kind;
+  });
+  if (!option) throw new Error(`Missing canonical interaction variant: ${kind}`);
+  return option.strict();
+}
+
+/** Closed allowlist for ordinary human presentation from a manager review. */
+export const managerHumanRequestSchema = z
+  .union([
+    strictCreationOption("ask_user_questions"),
+    strictCreationOption("request_confirmation"),
+  ])
+  .superRefine((value, ctx) => {
+    const record = value as Record<string, unknown>;
+    if (record.addresseeAgentId) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["addresseeAgentId"], message: "Ordinary presentation must address a human" });
+    }
+    if (record.kind === "ask_user_questions" && record.resolverPolicy !== undefined) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["resolverPolicy"], message: "ask_user_questions must omit resolverPolicy" });
+    }
+    if (record.kind === "request_confirmation" && record.resolverPolicy !== "human_only" && record.resolverPolicy !== "board_only") {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["resolverPolicy"], message: "request_confirmation requires explicit human_only" });
+    }
+    if (typeof record.addresseeUserId !== "string" || !record.addresseeUserId.trim()) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["addresseeUserId"], message: "Ordinary presentation requires one explicit authorized user" });
+    }
+  });
+
 export const managerDecisionSchema = z
   .union([
     z.object({ ...managerDecisionCommon, decision: z.literal("answer") }).strict(),
@@ -61,27 +96,17 @@ export const managerDecisionSchema = z
       .object({
         ...managerDecisionCommon,
         decision: z.literal("present"),
-        presentation: z.enum(["ordinary", "native"]),
-        humanRequest: z.unknown().optional(),
+        presentation: z.literal("ordinary"),
+        humanRequest: managerHumanRequestSchema,
       })
       .strict(),
-  ])
-  .superRefine((value, ctx) => {
-    if (value.decision !== "present") return;
-    if (value.presentation === "ordinary" && value.humanRequest === undefined) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ["humanRequest"],
-        message: "Ordinary presentation requires one humanRequest",
-      });
-    }
-    if (value.presentation === "native" && value.humanRequest !== undefined) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ["humanRequest"],
-        message: "Native presentation does not accept a humanRequest",
-      });
-    }
-  });
+    z
+      .object({
+        ...managerDecisionCommon,
+        decision: z.literal("present"),
+        presentation: z.literal("native"),
+      })
+      .strict(),
+  ]);
 
 export type ManagerDecisionInput = z.infer<typeof managerDecisionSchema>;

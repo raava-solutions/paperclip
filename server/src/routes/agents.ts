@@ -202,7 +202,8 @@ import type { AdapterAuthSignal, AdapterAuthSignalResponse, CodexAccountBindingC
 import { adapterSettingsService } from "../services/adapter-settings.js";
 import { skillVersionSelectionMap } from "../services/runtime-skill-selections.js";
 import { isFixedClaudeOAuthBinding, secretService } from "../services/secrets.js";
-import { authorizationDeniedDetails, issueReadSqlCondition } from "../services/authorization.js";
+import { approvalReadSqlCondition, authorizationDeniedDetails, issueReadSqlCondition } from "../services/authorization.js";
+import { inboxVisibleForUserCondition } from "../services/issues.js";
 import { skillAccessService } from "../services/skill-access.js";
 import { agentActivitySummaryQuerySchema, countAgentActivitySince } from "../services/agent-activity-summary.js";
 import { buildAgentSkillSnapshotPayload } from "./agent-skills-runtime-helpers.js";
@@ -4804,6 +4805,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const query = agentMineInboxQuerySchema.parse({ ...req.query, view: undefined });
     const companyId = req.actor.companyId;
     const readCondition = await issueReadSqlCondition(db, req.actor);
+    const approvalReadCondition = await approvalReadSqlCondition(db, req.actor);
+    const hireApprovalAllowed = await access.canUser(companyId, query.userId, "agents:create");
     const policy = await escalationPolicyService(db).getEffective(companyId);
     const requestedView = (rawView as "action" | "observing" | "all" | "participated" | undefined) ?? policy.mineDefault;
     const issuesSvc = issueService(db);
@@ -4825,6 +4828,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
           AND issue_thread_interactions.status = 'pending'
           AND issue_thread_interactions.addressee_user_id = ${query.userId}
           AND ${readCondition}
+          AND ${inboxVisibleForUserCondition(companyId, query.userId)}
         UNION
         SELECT issues.id::text AS issue_id
         FROM issues
@@ -4832,27 +4836,18 @@ function inlineAgentFileMimeType(filename: string): string | null {
           AND issues.assignee_user_id = ${query.userId}
           AND issues.status NOT IN ('done', 'cancelled', 'canceled', 'closed')
           AND ${readCondition}
+          AND ${inboxVisibleForUserCondition(companyId, query.userId)}
         UNION
         SELECT unnest(
           COALESCE(
-            (SELECT array_agg(issue_approvals.issue_id::text)
+            (SELECT array_agg(DISTINCT issue_approvals.issue_id::text)
              FROM approvals
              INNER JOIN issue_approvals ON issue_approvals.approval_id = approvals.id
                AND issue_approvals.company_id = approvals.company_id
              WHERE approvals.company_id = ${companyId}
                AND approvals.status = 'pending'
-               AND (
-                 approvals.payload->'requiredUserIds' ? ${query.userId}
-                 OR approvals.payload->'requiredVoterIds' ? ${query.userId}
-                 OR approvals.payload->>'boardUserId' = ${query.userId}
-                 OR approvals.payload->>'requiredUserId' = ${query.userId}
-                 OR (
-                   approvals.payload->'requiredUserIds' IS NULL
-                   AND approvals.payload->'requiredVoterIds' IS NULL
-                   AND approvals.payload->>'boardUserId' IS NULL
-                   AND approvals.payload->>'requiredUserId' IS NULL
-                 )
-               )),
+               AND ${approvalReadCondition}
+               AND (approvals.type <> 'hire_agent' OR ${hireApprovalAllowed})),
             ARRAY[]::text[]
           )
         ) AS issue_id
@@ -4879,7 +4874,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
         const companyRows = await issuesSvc.list(companyId, {
           readCondition,
           status: query.status,
-          limit: ISSUE_LIST_DEFAULT_LIMIT,
+          issueIds: missingIds,
+          limit: Math.min(Math.max(missingIds.length, ISSUE_LIST_DEFAULT_LIMIT), 5000),
         });
         const wanted = new Set(missingIds);
         rows = [...participationRows, ...companyRows.filter((row) => wanted.has(row.id))];

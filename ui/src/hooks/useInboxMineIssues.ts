@@ -32,8 +32,22 @@ type EarlyMineBootstrap = {
   promise: Promise<InboxMineSnapshot | null>;
 };
 
-export function inboxMineContextKey(companyId: string, userId: string | null) {
-  return [...queryKeys.issues.list(companyId), "mine-context", userId] as const;
+export type InboxMineView = "action" | "observing" | "all" | "participated";
+
+export function inboxMineContextKey(
+  companyId: string,
+  userId: string | null,
+  view: InboxMineView = "participated",
+) {
+  return view === "participated"
+    ? [...queryKeys.issues.list(companyId), "mine-context", userId] as const
+    : [...queryKeys.issues.list(companyId), "mine-context", view, userId] as const;
+}
+
+function inboxMineIndexKey(companyId: string, userId: string | null, view: InboxMineView) {
+  return view === "participated"
+    ? queryKeys.issues.listMineByMeIndex(companyId, userId)
+    : queryKeys.issues.listMineByMeViewIndex(companyId, userId, view);
 }
 
 async function consumeEarlyMineBootstrap(
@@ -86,14 +100,21 @@ export async function fetchInboxMineIssues(
   companyId: string,
   userId: string,
   signal?: AbortSignal,
+  view?: InboxMineView,
 ): Promise<Issue[]> {
-  const early = await consumeEarlyMineBootstrap(companyId, userId, signal);
-  const next = early ?? await issuesApi.inboxMine(companyId, { signal });
+  const effectiveView = view ?? "participated";
+  const early = effectiveView === "participated"
+    ? await consumeEarlyMineBootstrap(companyId, userId, signal)
+    : null;
+  const next = early ?? await issuesApi.inboxMine(companyId, {
+    signal,
+    ...(view ? { view } : {}),
+  });
   if (next.userId !== userId) {
     void client.invalidateQueries({ queryKey: queryKeys.auth.session });
     throw new ApiError("Your account changed. Refresh the inbox.", 409, { error: "account_changed" });
   }
-  client.setQueryData(inboxMineContextKey(companyId, userId), next);
+  client.setQueryData(inboxMineContextKey(companyId, userId, effectiveView), next);
   return next.issues as Issue[];
 }
 
@@ -242,19 +263,20 @@ export function useInboxMinePrefetchHandlers(
   }), [prefetch]);
 }
 
-export function useInboxMineIssues({ companyId, userId, enabled }: {
+export function useInboxMineIssues({ companyId, userId, enabled, view = "participated" }: {
   companyId: string | null;
   userId: string | null;
   enabled: boolean;
+  view?: InboxMineView;
 }) {
   const client = useQueryClient();
-  const contextKey = useMemo(() => inboxMineContextKey(companyId!, userId), [companyId, userId]);
-  const queryKey = useMemo(() => queryKeys.issues.listMineByMeIndex(companyId!, userId), [companyId, userId]);
+  const contextKey = useMemo(() => inboxMineContextKey(companyId!, userId, view), [companyId, userId, view]);
+  const queryKey = useMemo(() => inboxMineIndexKey(companyId!, userId, view), [companyId, userId, view]);
   const { data: snapshot } = useQuery<InboxMineSnapshot>({ queryKey: contextKey, enabled: false });
   const active = enabled && !!companyId && !!userId;
   const query = useQuery({
     queryKey,
-    queryFn: ({ signal }) => fetchInboxMineIssues(client, companyId!, userId!, signal),
+    queryFn: ({ signal }) => fetchInboxMineIssues(client, companyId!, userId!, signal, view),
     enabled: active,
     refetchOnMount: (currentQuery) => {
       if (currentQuery.state.fetchStatus === "fetching") return false;

@@ -29,6 +29,7 @@ const INTERACTION_KIND_LABELS: Record<IssueThreadInteractionKind, string> = {
   propose_responsibility_bar: "Proposed bars",
   propose_automation: "Proposed automations",
   propose_dashboard_changes: "Proposed dashboard changes",
+  manager_review: "Manager review",
 };
 
 /**
@@ -67,12 +68,14 @@ const DEFAULT_POLICY_EFFECTS: Record<IssueThreadInteractionCanonicalResolverPoli
   anyone: UNSET_EFFECTS.defaultPolicy,
   not_creator: "New cards exclude the agent that created them, so the answer comes from someone else.",
   human_only: "New cards wait for a user in the organization. Agents are turned away.",
+  designated_manager: "New cards route through the designated manager chain.",
 };
 
 const CAP_EFFECTS: Record<IssueThreadInteractionCanonicalResolverPolicy, string> = {
   anyone: UNSET_EFFECTS.cap,
   not_creator: "Even a card that asks for Anyone is narrowed to exclude its creator.",
   human_only: "Every card of this kind waits for a person, whatever it asked for.",
+  designated_manager: "Every card of this kind routes through the designated manager chain.",
 };
 
 function governanceOptions(field: GovernanceField): {

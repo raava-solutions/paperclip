@@ -922,7 +922,13 @@ function StreamlinedInbox({
   });
   const currentUserId = session?.user.id ?? session?.session.userId ?? null;
   const canArchiveTaskFromTab = canArchiveFromTab || (isTasksUnread && !!currentUserId);
-  const minePages = useInboxMineIssues({ companyId: selectedCompanyId, userId: currentUserId, enabled: tab === "mine" });
+  const [mineView, setMineView] = useState<"action" | "observing" | "all" | "participated">("participated");
+  const minePages = useInboxMineIssues({
+    companyId: selectedCompanyId,
+    userId: currentUserId,
+    enabled: tab === "mine",
+    view: mineView,
+  });
   const { snapshot: mineSnapshot } = minePages;
   // On a returning visit the saved query cache restores Mine's snapshot and the
   // approvals, join requests and dismissals it showed. Those stand in until the
@@ -3061,12 +3067,54 @@ function StreamlinedInbox({
         ) : null}
       />
 
-      {listError && (
+      {tab === "mine" ? (
+        <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Mine view">
+          {([
+            ["action", "Action"],
+            ["observing", "Observing"],
+            ["participated", "Participated"],
+            ["all", "All"],
+          ] as const).map(([value, label]) => (
+            <Button
+              key={value}
+              type="button"
+              size="sm"
+              variant={mineView === value ? "default" : "outline"}
+              aria-pressed={mineView === value}
+              data-testid={`mine-view-${value}`}
+              onClick={() => setMineView(value)}
+            >
+              {label}
+            </Button>
+          ))}
+          {mineView === "action" && typeof mineSnapshot?.actionableIssueCount === "number" ? (
+            <span className="text-xs text-muted-foreground" data-testid="mine-actionable-count">
+              {mineSnapshot.actionableIssueCount} actionable
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+      {tab === "mine" && (mineIssuesError as ApiError | null)?.status === 503 ? (
+        <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-destructive" data-testid="mine-attention-unavailable">
+          <p>Attention items are temporarily unavailable. Approvals remain available.</p>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              void queryClient.refetchQueries({ queryKey: mineIssuesQueryKey, exact: true });
+              retryFailedSources();
+            }}
+          >
+            Retry
+          </Button>
+          <Link to="/approvals" className="underline">Open approvals</Link>
+        </div>
+      ) : listError ? (
         <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
           <p>Unable to load the inbox: {describeError(listError).body}</p>
           <Button variant="outline" size="sm" onClick={() => { retryFailedSources(); if (externalObjectSummariesError) retryExternalObjectSummaries(); }}>Retry</Button>
         </div>
-      )}
+      ) : null}
       {actionError && <p className="text-sm text-destructive">{actionError}</p>}
 
       {tab === "blocked" ? (

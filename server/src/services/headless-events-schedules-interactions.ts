@@ -42,6 +42,7 @@ import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { ensureChannel } from "./headless-channels.js";
 import { heartbeatService } from "./heartbeat.js";
+import { assertEscalationInteractionCreationAllowed } from "./issue-thread-interactions.js";
 import { listIssueDependencyReadinessMap } from "./issues.js";
 import { logger } from "../middleware/logger.js";
 import {
@@ -306,6 +307,12 @@ export async function askOnIssue(
       input.continuationPolicy ??
       (isClaimedPoolTask || isUnassignedTask ? "requeue_on_resolve" : "wake_assignee");
     const resolverPolicy = input.humanOnly ? "human_only" : "anyone";
+    const escalationCheck = await assertEscalationInteractionCreationAllowed(
+      tx,
+      issue,
+      { kind: "ask_user_questions", resolverPolicy, addresseeAgentId, addresseeUserId: null },
+      { agentId: actor.agentId ?? null },
+    );
 
     const payload: AskUserQuestionsPayload = {
       version: 1,
@@ -356,6 +363,7 @@ export async function askOnIssue(
         createdByAgentId: actor.agentId ?? null,
         createdByUserId: actor.agentId ? null : (actor.userId ?? null),
         addresseeAgentId,
+        addresseeUserId: escalationCheck.addresseeUserId,
         payload: payload as IssueThreadInteractionPayload,
       })
       .returning();
@@ -546,6 +554,12 @@ export async function confirmOnIssue(
           ? "requeue_on_resolve"
           : "wake_assignee");
     const resolverPolicy = input.humanOnly ? "human_only" : "anyone";
+    const escalationCheck = await assertEscalationInteractionCreationAllowed(
+      tx,
+      issue,
+      { kind: "request_confirmation", resolverPolicy, addresseeAgentId: null, addresseeUserId: null },
+      { agentId: actor.agentId ?? null },
+    );
 
     const payload: RequestConfirmationPayload = {
       version: 1,
@@ -583,6 +597,7 @@ export async function confirmOnIssue(
         title: input.prompt.slice(0, 140),
         createdByAgentId: actor.agentId ?? null,
         createdByUserId: actor.agentId ? null : (actor.userId ?? null),
+        addresseeUserId: escalationCheck.addresseeUserId,
         payload: payload as IssueThreadInteractionPayload,
       })
       .returning();

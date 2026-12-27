@@ -496,6 +496,7 @@ import {
   type ParentPlacement,
 } from "../services/issue-hierarchy.js";
 import {
+  approvalReadSqlCondition,
   authorizationDeniedDetails,
   issueReadSqlCondition,
   resolveBoardIssueReadShape,
@@ -9870,13 +9871,41 @@ export function issueRoutes(
       if (prepared.kind !== "compact") throw new Error("Expected compact inbox rows");
       return prepared.body;
     };
-    const requestKey = issueListRequestKey({ req, companyId, normalizedQuery: { view: "mine-snapshot" }, route: "GET /api/companies/:companyId/inbox/mine" });
+    const authVersion = shortHash(stableJson({
+      source: req.actor.source ?? null,
+      isInstanceAdmin: req.actor.type === "board" ? Boolean(req.actor.isInstanceAdmin) : false,
+      companyIds: req.actor.companyIds ?? [],
+      memberships: req.actor.memberships ?? [],
+      keyId: req.actor.keyId ?? null,
+    }));
+    const requestKey = issueListRequestKey({
+      req,
+      companyId,
+      normalizedQuery: { view: "mine-snapshot", requestedView, authVersion },
+      route: "GET /api/companies/:companyId/inbox/mine",
+    });
     const coordinated = await coordinateIssueListGet({
       req, companyId, requestKey, allowTtlCache: false, retireOnCompanyChange: true, diagnostics: opts.issueListDiagnostics,
       compute: async () => {
         let attentionUnavailable = false;
         const actionReasonsByIssue = new Map<string, string[]>();
         const standaloneApprovalIds: string[] = [];
+        const mandatoryApprovalIssueIds = new Set<string>();
+        const approvalReadCond = await approvalReadSqlCondition(db, req.actor, readCondition);
+        const approvalTypeAllowedCache = new Map<string, boolean>();
+        const approvalTypeAllowed = async (type: string) => {
+          const cached = approvalTypeAllowedCache.get(type);
+          if (cached !== undefined) return cached;
+          const allowed = type === "hire_agent"
+            ? await access.canUser(companyId, userId, "agents:create")
+            : await access.decide({
+                actor: req.actor,
+                action: "company_scope:read",
+                resource: { type: "company", companyId },
+              }).then((decision) => decision.allowed);
+          approvalTypeAllowedCache.set(type, allowed);
+          return allowed;
+        };
         const addAction = (issueId: string, reason: string) => {
           const existing = actionReasonsByIssue.get(issueId) ?? [];
           if (!existing.includes(reason)) existing.push(reason);
@@ -9895,14 +9924,16 @@ export function issueRoutes(
                 AND issue_thread_interactions.addressee_user_id = ${userId}
                 AND ${readCondition}
               UNION ALL
-              SELECT 'approval'::text AS source, NULL::text AS issue_id, NULL::text AS kind, approvals.payload AS payload,
+              SELECT 'approval'::text AS source, NULL::text AS issue_id, approvals.type::text AS kind, approvals.payload AS payload,
                 approvals.id::text AS approval_id,
                 (SELECT jsonb_agg(issue_approvals.issue_id::text)
                  FROM issue_approvals
                  WHERE issue_approvals.company_id = approvals.company_id
                    AND issue_approvals.approval_id = approvals.id) AS linked_issue_ids
               FROM approvals
-              WHERE approvals.company_id = ${companyId} AND approvals.status = 'pending'
+              WHERE approvals.company_id = ${companyId}
+                AND approvals.status = 'pending'
+                AND ${approvalReadCond}
               UNION ALL
               SELECT 'assignment'::text AS source, issues.id::text AS issue_id, issues.status::text AS kind, NULL::jsonb AS payload,
                 NULL::text AS approval_id, NULL::jsonb AS linked_issue_ids
@@ -9917,20 +9948,16 @@ export function issueRoutes(
                 if (rawRow.kind === "request_confirmation" && payload.qualityReview) addAction(String(rawRow.issue_id), "review");
                 else addAction(String(rawRow.issue_id), "response");
               } else if (rawRow.source === "approval") {
-                const payload = (rawRow.payload ?? {}) as Record<string, unknown>;
-                const requiredUsers = [
-                  ...(Array.isArray(payload.requiredUserIds) ? payload.requiredUserIds : []),
-                  ...(Array.isArray(payload.requiredVoterIds) ? payload.requiredVoterIds : []),
-                  ...(typeof payload.boardUserId === "string" ? [payload.boardUserId] : []),
-                  ...(typeof payload.requiredUserId === "string" ? [payload.requiredUserId] : []),
-                ].filter((value): value is string => typeof value === "string");
-                if (requiredUsers.length > 0 && !requiredUsers.includes(userId)) continue;
+                if (!(await approvalTypeAllowed(String(rawRow.kind ?? "")))) continue;
                 const linkedIssueIds = Array.isArray(rawRow.linked_issue_ids) ? rawRow.linked_issue_ids as string[] : [];
                 if (linkedIssueIds.length === 0) {
                   const approvalId = String(rawRow.approval_id);
                   if (!standaloneApprovalIds.includes(approvalId)) standaloneApprovalIds.push(approvalId);
                 } else {
-                  for (const linkedIssueId of linkedIssueIds) addAction(linkedIssueId, "approval");
+                  for (const linkedIssueId of linkedIssueIds) {
+                    mandatoryApprovalIssueIds.add(linkedIssueId);
+                    addAction(linkedIssueId, "approval");
+                  }
                 }
               } else if (rawRow.source === "assignment") {
                 const status = String(rawRow.kind ?? "");
@@ -9957,19 +9984,36 @@ export function issueRoutes(
           };
         }
         const actionIssueIds = [...actionReasonsByIssue.keys()];
-        const actionRows = actionIssueIds.length === 0 ? [] : await readCompact({
+        const rawActionRows = actionIssueIds.length === 0 ? [] : await readCompact({
           readCondition,
           issueIds: actionIssueIds,
+          inboxArchivedByUserId: userId,
           listProjection: "index",
           sortField: "updated",
           sortDir: "desc",
-          limit: 100,
+          limit: Math.min(Math.max(actionIssueIds.length, 100), 5000),
           includeRoutineExecutions: true,
         }, "index");
+        const actionRowsById = new Map(rawActionRows.map((row) => [row.id, row]));
+        const archivedMandatoryIds = [...mandatoryApprovalIssueIds].filter((id) => actionReasonsByIssue.has(id) && !actionRowsById.has(id));
+        if (archivedMandatoryIds.length > 0) {
+          const mandatoryRows = await readCompact({
+            readCondition,
+            issueIds: archivedMandatoryIds,
+            listProjection: "index",
+            sortField: "updated",
+            sortDir: "desc",
+            limit: Math.min(archivedMandatoryIds.length, 5000),
+            includeRoutineExecutions: true,
+          }, "index");
+          for (const row of mandatoryRows) actionRowsById.set(row.id, row);
+        }
+        const actionRows = [...actionRowsById.values()];
         const readableActionIds = new Set(actionRows.map((row) => row.id));
         for (const issueId of actionIssueIds) {
           if (!readableActionIds.has(issueId)) actionReasonsByIssue.delete(issueId);
         }
+        const actionableIssueCount = actionReasonsByIssue.size;
         const rawBody = { companyId, userId, ...await readInboxMine({
           loadIssues: (issueOpts) => timing.time("issues", () => readCompact(listFilters, "index", {
             timePhase: timing.listPhases,
@@ -10026,11 +10070,12 @@ export function issueRoutes(
               if (bUpdated !== aUpdated) return bUpdated - aUpdated;
               return String(a.id).localeCompare(String(b.id));
             });
-        const filteredIssues = requestedView === "action"
+        const filteredIssuesAll = requestedView === "action"
           ? mergedIssues.filter((row) => actionReasonsByIssue.has(String(row.id)))
           : requestedView === "observing"
             ? mergedIssues.filter((row) => !actionReasonsByIssue.has(String(row.id)))
             : mergedIssues;
+        const filteredIssues = filteredIssuesAll.slice(0, 100);
         const returnedIds = new Set(filteredIssues.map((row) => String(row.id)));
         const attentionByIssueId: Record<string, { state: "action" | "observing"; reasons: string[] }> = {};
         for (const issue of filteredIssues) {
@@ -10066,7 +10111,7 @@ export function issueRoutes(
           failureRuns,
           failureIssueIds,
           attentionByIssueId,
-          actionableIssueCount: filteredIssues.filter((row) => actionReasonsByIssue.has(String(row.id))).length,
+          actionableIssueCount,
           standaloneApprovalIds,
           standaloneApprovalCount: standaloneApprovalIds.length,
           view: requestedView,
@@ -20618,12 +20663,15 @@ export function issueRoutes(
             code: "human_route_forbidden",
           });
         }
+        if (await assertLowTrustControlPlaneDenied(req, res, issue.companyId, issue)) return;
+        const agentRunId = requireAgentRunId(req, res);
+        if (!agentRunId) return;
         const routing = escalationRoutingService(db);
         const result = await routing.createManagerReview({
           companyId: issue.companyId,
           issueId: issue.id,
           actorAgentId: req.actor.agentId ?? null,
-          actorRunId: req.actor.runId ?? null,
+          actorRunId: agentRunId,
           body: req.body,
         });
         res.status(result.status).json(result.body);
@@ -20695,81 +20743,6 @@ export function issueRoutes(
       // transaction (see assertRequestConfirmationTargetIsCurrent). We deliberately
       // do not pre-check the revision here: a separate route-level read would be
       // non-atomic with the insert and only duplicate the service gate.
-      if (req.actor.type === "agent") {
-        const escalationPolicy = await escalationPolicyService(db).getEffective(issue.companyId);
-        if (escalationPolicy.mode === "enforce") {
-          const actorAgentId = req.actor.agentId ?? null;
-          const isExecutive = Boolean(actorAgentId && actorAgentId === escalationPolicy.executiveAgentId);
-          if (
-            req.body.kind === "ask_user_questions"
-            && (req.body.resolverPolicy === "human_only" || req.body.resolverPolicy === "board_only")
-          ) {
-            await escalationPolicyService(db).logAudit({
-              companyId: issue.companyId,
-              issueId: issue.id,
-              actorType: "agent",
-              actorId: actorAgentId,
-              action: "interaction_create_denied",
-              reason: "invalid_interaction",
-              policyGeneration: escalationPolicy.generation,
-            });
-            throw badRequest("Supply one valid interaction kind and at most one addressee.", {
-              code: "invalid_interaction",
-            });
-          }
-          if (req.body.addresseeAgentId && req.body.addresseeUserId) {
-            throw badRequest("Supply one valid interaction kind and at most one addressee.", {
-              code: "invalid_interaction",
-            });
-          }
-          if (req.body.addresseeAgentId) {
-            await escalationPolicyService(db).logAudit({
-              companyId: issue.companyId,
-              issueId: issue.id,
-              actorType: "agent",
-              actorId: actorAgentId,
-              action: "interaction_create_denied",
-              reason: isExecutive ? "manager_route_required" : "manager_route_required",
-              policyGeneration: escalationPolicy.generation,
-            });
-            throw forbidden("Use the designated next manager and designated_manager policy.", {
-              code: "manager_route_required",
-            });
-          }
-          if (!isExecutive) {
-            await escalationPolicyService(db).logAudit({
-              companyId: issue.companyId,
-              issueId: issue.id,
-              actorType: "agent",
-              actorId: actorAgentId,
-              action: "interaction_create_denied",
-              reason: "human_route_forbidden",
-              policyGeneration: escalationPolicy.generation,
-            });
-            throw forbidden("Send a manager_review to your department lead or executive.", {
-              code: "human_route_forbidden",
-            });
-          }
-          if (!req.body.addresseeUserId) {
-            const responsible = (issue as { responsibleUserId?: string | null }).responsibleUserId ?? null;
-            if (!responsible) {
-              await escalationPolicyService(db).logAudit({
-                companyId: issue.companyId,
-                issueId: issue.id,
-                actorType: "agent",
-                actorId: actorAgentId,
-                action: "interaction_create_denied",
-                reason: "route_unavailable",
-                policyGeneration: escalationPolicy.generation,
-              });
-              throw unprocessable("Ask a company administrator to repair the escalation route.", {
-                code: "route_unavailable",
-              });
-            }
-            req.body.addresseeUserId = responsible;
-          }
-        }
-      }
       const interaction = await issueThreadInteractionService(db).create(
         issue,
         {
@@ -20949,12 +20922,16 @@ export function issueRoutes(
       );
       if (!issue) return;
       assertBoard(req);
-      const runActor = req.actor as { userId?: string | null };
+      if (!req.actor.userId || !(await access.canUser(issue.companyId, req.actor.userId, "users:manage_permissions"))) {
+        throw forbidden("Human company administrator authority required", {
+          code: "escalation_policy_admin_required",
+        });
+      }
       const hop = await escalationRoutingService(db).withdrawHop({
         companyId: issue.companyId,
         issueId: issue.id,
         hopId: interactionId,
-        actorUserId: runActor.userId ?? "board",
+        actorUserId: req.actor.userId,
       });
       res.json({ id: hop.id, status: hop.status, version: hop.version });
     },

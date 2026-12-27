@@ -38,6 +38,7 @@ const RESOLVER_POLICY_LABELS: Record<IssueThreadInteractionCanonicalResolverPoli
   anyone: "Anyone",
   not_creator: "Anyone except creator",
   human_only: "Human only",
+  designated_manager: "Designated manager",
 };
 
 /**
@@ -52,6 +53,7 @@ const RESOLVER_POLICY_EFFECTS: Record<IssueThreadInteractionCanonicalResolverPol
   not_creator:
     "Anyone in the organization except the agent that created the card, and its run. Use this when the answer has to come from someone else.",
   human_only: "Only users in the organization can respond.",
+  designated_manager: "Only the designated manager chain can respond.",
 };
 
 /** Accepts canonical values and the deprecated `board_*` compatibility aliases. */
